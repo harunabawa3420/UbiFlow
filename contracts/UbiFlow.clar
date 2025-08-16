@@ -7,6 +7,11 @@
 (define-constant ERR-TRANSACTION-NOT-FOUND (err u106))
 (define-constant ERR-INVALID-PERIOD (err u107))
 (define-constant ERR-UNAUTHORIZED-ACCESS (err u108))
+(define-constant ERR-POOL-NOT-FOUND (err u109))
+(define-constant ERR-POOL-INACTIVE (err u110))
+(define-constant ERR-POOL-INSUFFICIENT-FUNDS (err u111))
+(define-constant ERR-BENEFICIARY-NOT-ELIGIBLE (err u112))
+(define-constant ERR-POOL-ALREADY-EXISTS (err u113))
 
 (define-constant GRANT-AMOUNT u1000)
 (define-constant COOLDOWN-BLOCKS u144)
@@ -16,8 +21,19 @@
 (define-constant TRANSACTION-FUNDING u2)
 (define-constant TRANSACTION-REGISTRATION u3)
 (define-constant TRANSACTION-DEACTIVATION u4)
+(define-constant TRANSACTION-POOL-CLAIM u5)
+(define-constant TRANSACTION-POOL-FUNDING u6)
+
+(define-constant POOL-STATUS-ACTIVE u1)
+(define-constant POOL-STATUS-INACTIVE u2)
+(define-constant POOL-STATUS-SUSPENDED u3)
+
+(define-constant POOL-TYPE-STANDARD u1)
+(define-constant POOL-TYPE-EMERGENCY u2)
+(define-constant POOL-TYPE-PREMIUM u3)
 
 (define-data-var contract-owner principal tx-sender)
+(define-data-var pool-counter uint u0)
 (define-data-var treasury-balance uint u0)
 (define-data-var total-distributed uint u0)
 (define-data-var beneficiary-count uint u0)
@@ -86,6 +102,47 @@
     average-claim-amount: uint,
     beneficiary-growth-rate: uint,
     treasury-utilization-rate: uint
+  }
+)
+
+(define-map RewardPools
+  uint
+  {
+    pool-name: (string-ascii 64),
+    pool-type: uint,
+    grant-amount: uint,
+    cooldown-blocks: uint,
+    balance: uint,
+    status: uint,
+    total-distributed: uint,
+    beneficiary-count: uint,
+    created-at: uint,
+    eligibility-criteria: uint,
+    min-transactions: uint,
+    min-claim-interval: uint
+  }
+)
+
+(define-map PoolBeneficiaries
+  {pool-id: uint, beneficiary: principal}
+  {
+    enrolled: bool,
+    last-claim: uint,
+    total-claimed: uint,
+    eligibility-score: uint,
+    enrollment-date: uint
+  }
+)
+
+(define-map PoolAnalytics
+  uint
+  {
+    total-claims: uint,
+    total-funding: uint,
+    average-claim-amount: uint,
+    active-beneficiaries: uint,
+    last-updated: uint,
+    utilization-rate: uint
   }
 )
 
@@ -383,3 +440,238 @@
     current-period-claims: (var-get period-claim-count),
     current-period-funding: (var-get period-funding-amount)
   }))
+
+(define-public (create-reward-pool (pool-name (string-ascii 64)) (pool-type uint) (grant-amount uint) (cooldown-blocks uint) (eligibility-criteria uint) (min-transactions uint) (min-claim-interval uint))
+  (let (
+    (pool-id (+ (var-get pool-counter) u1))
+    )
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (> grant-amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (> cooldown-blocks u0) ERR-INVALID-PERIOD)
+    (asserts! (is-none (map-get? RewardPools pool-id)) ERR-POOL-ALREADY-EXISTS)
+    (map-set RewardPools
+      pool-id
+      {
+        pool-name: pool-name,
+        pool-type: pool-type,
+        grant-amount: grant-amount,
+        cooldown-blocks: cooldown-blocks,
+        balance: u0,
+        status: POOL-STATUS-ACTIVE,
+        total-distributed: u0,
+        beneficiary-count: u0,
+        created-at: stacks-block-height,
+        eligibility-criteria: eligibility-criteria,
+        min-transactions: min-transactions,
+        min-claim-interval: min-claim-interval
+      })
+    (map-set PoolAnalytics
+      pool-id
+      {
+        total-claims: u0,
+        total-funding: u0,
+        average-claim-amount: u0,
+        active-beneficiaries: u0,
+        last-updated: stacks-block-height,
+        utilization-rate: u0
+      })
+    (var-set pool-counter pool-id)
+    (ok pool-id)))
+
+(define-public (fund-reward-pool (pool-id uint) (amount uint))
+  (let (
+    (pool-data (unwrap! (map-get? RewardPools pool-id) ERR-POOL-NOT-FOUND))
+    )
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (is-eq (get status pool-data) POOL-STATUS-ACTIVE) ERR-POOL-INACTIVE)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (map-set RewardPools
+      pool-id
+      (merge pool-data {
+        balance: (+ (get balance pool-data) amount)
+      }))
+    (unwrap-panic (update-pool-analytics pool-id amount u0 u0))
+    (unwrap-panic (record-transaction TRANSACTION-POOL-FUNDING tx-sender amount))
+    (ok true)))
+
+(define-public (enroll-beneficiary-in-pool (pool-id uint) (beneficiary principal))
+  (let (
+    (pool-data (unwrap! (map-get? RewardPools pool-id) ERR-POOL-NOT-FOUND))
+    (beneficiary-data (unwrap! (map-get? Beneficiaries beneficiary) ERR-NOT-REGISTERED))
+    (analytics (default-to 
+      {
+        total-transactions: u0,
+        average-claim-interval: u0,
+        first-claim-block: u0,
+        last-activity-block: u0,
+        claim-frequency-score: u0
+      } 
+      (map-get? BeneficiaryAnalytics beneficiary)))
+    (eligibility-score (calculate-eligibility-score analytics pool-data))
+    )
+    (asserts! (is-authorized-validator tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq (get status pool-data) POOL-STATUS-ACTIVE) ERR-POOL-INACTIVE)
+    (asserts! (get status beneficiary-data) ERR-NOT-AUTHORIZED)
+    (asserts! (>= eligibility-score (get eligibility-criteria pool-data)) ERR-BENEFICIARY-NOT-ELIGIBLE)
+    (asserts! (is-none (map-get? PoolBeneficiaries {pool-id: pool-id, beneficiary: beneficiary})) ERR-ALREADY-REGISTERED)
+    (map-set PoolBeneficiaries
+      {pool-id: pool-id, beneficiary: beneficiary}
+      {
+        enrolled: true,
+        last-claim: u0,
+        total-claimed: u0,
+        eligibility-score: eligibility-score,
+        enrollment-date: stacks-block-height
+      })
+    (map-set RewardPools
+      pool-id
+      (merge pool-data {
+        beneficiary-count: (+ (get beneficiary-count pool-data) u1)
+      }))
+    (unwrap-panic (update-pool-analytics pool-id u0 u0 u1))
+    (ok true)))
+
+(define-public (claim-from-pool (pool-id uint))
+  (let (
+    (pool-data (unwrap! (map-get? RewardPools pool-id) ERR-POOL-NOT-FOUND))
+    (beneficiary-pool-data (unwrap! (map-get? PoolBeneficiaries {pool-id: pool-id, beneficiary: tx-sender}) ERR-BENEFICIARY-NOT-ELIGIBLE))
+    (current-block stacks-block-height)
+    (grant-amount (get grant-amount pool-data))
+    )
+    (asserts! (get enrolled beneficiary-pool-data) ERR-BENEFICIARY-NOT-ELIGIBLE)
+    (asserts! (is-eq (get status pool-data) POOL-STATUS-ACTIVE) ERR-POOL-INACTIVE)
+    (asserts! (>= current-block (+ (get last-claim beneficiary-pool-data) (get cooldown-blocks pool-data))) ERR-COOLDOWN-ACTIVE)
+    (asserts! (>= (get balance pool-data) grant-amount) ERR-POOL-INSUFFICIENT-FUNDS)
+    (map-set PoolBeneficiaries
+      {pool-id: pool-id, beneficiary: tx-sender}
+      (merge beneficiary-pool-data {
+        last-claim: current-block,
+        total-claimed: (+ (get total-claimed beneficiary-pool-data) grant-amount)
+      }))
+    (map-set RewardPools
+      pool-id
+      (merge pool-data {
+        balance: (- (get balance pool-data) grant-amount),
+        total-distributed: (+ (get total-distributed pool-data) grant-amount)
+      }))
+    (unwrap-panic (update-pool-analytics pool-id u0 grant-amount u0))
+    (unwrap-panic (record-transaction TRANSACTION-POOL-CLAIM tx-sender grant-amount))
+    (as-contract
+      (stx-transfer? grant-amount (as-contract tx-sender) tx-sender))))
+
+(define-public (toggle-pool-status (pool-id uint) (new-status uint))
+  (let (
+    (pool-data (unwrap! (map-get? RewardPools pool-id) ERR-POOL-NOT-FOUND))
+    )
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (map-set RewardPools
+      pool-id
+      (merge pool-data {
+        status: new-status
+      }))
+    (ok true)))
+
+(define-private (calculate-eligibility-score (analytics {total-transactions: uint, average-claim-interval: uint, first-claim-block: uint, last-activity-block: uint, claim-frequency-score: uint}) (pool-data {pool-name: (string-ascii 64), pool-type: uint, grant-amount: uint, cooldown-blocks: uint, balance: uint, status: uint, total-distributed: uint, beneficiary-count: uint, created-at: uint, eligibility-criteria: uint, min-transactions: uint, min-claim-interval: uint}))
+  (let (
+    (transaction-score (if (>= (get total-transactions analytics) (get min-transactions pool-data)) u50 u0))
+    (interval-score (if (>= (get average-claim-interval analytics) (get min-claim-interval pool-data)) u30 u0))
+    (frequency-score (if (> (get claim-frequency-score analytics) u0) u20 u0))
+    )
+    (+ transaction-score interval-score frequency-score)))
+
+(define-private (update-pool-analytics (pool-id uint) (funding-amount uint) (claim-amount uint) (beneficiary-change uint))
+  (let (
+    (current-analytics (default-to
+      {
+        total-claims: u0,
+        total-funding: u0,
+        average-claim-amount: u0,
+        active-beneficiaries: u0,
+        last-updated: u0,
+        utilization-rate: u0
+      }
+      (map-get? PoolAnalytics pool-id)))
+    (pool-data (unwrap-panic (map-get? RewardPools pool-id)))
+    (new-total-claims (if (> claim-amount u0) (+ (get total-claims current-analytics) u1) (get total-claims current-analytics)))
+    (new-total-funding (+ (get total-funding current-analytics) funding-amount))
+    (new-average (if (> new-total-claims u0) (/ (+ (get total-distributed pool-data) claim-amount) new-total-claims) u0))
+    (new-utilization (if (> (get balance pool-data) u0) (/ (* (get total-distributed pool-data) u100) (+ (get balance pool-data) (get total-distributed pool-data))) u0))
+    )
+    (map-set PoolAnalytics
+      pool-id
+      {
+        total-claims: new-total-claims,
+        total-funding: new-total-funding,
+        average-claim-amount: new-average,
+        active-beneficiaries: (+ (get active-beneficiaries current-analytics) beneficiary-change),
+        last-updated: stacks-block-height,
+        utilization-rate: new-utilization
+      })
+    (ok true)))
+
+(define-read-only (get-reward-pool (pool-id uint))
+  (map-get? RewardPools pool-id))
+
+(define-read-only (get-pool-beneficiary-info (pool-id uint) (beneficiary principal))
+  (map-get? PoolBeneficiaries {pool-id: pool-id, beneficiary: beneficiary}))
+
+(define-read-only (get-pool-analytics (pool-id uint))
+  (map-get? PoolAnalytics pool-id))
+
+(define-read-only (can-claim-from-pool (pool-id uint) (beneficiary principal))
+  (match (map-get? RewardPools pool-id)
+    pool-data (match (map-get? PoolBeneficiaries {pool-id: pool-id, beneficiary: beneficiary})
+      beneficiary-data (ok (and
+        (get enrolled beneficiary-data)
+        (is-eq (get status pool-data) POOL-STATUS-ACTIVE)
+        (>= stacks-block-height (+ (get last-claim beneficiary-data) (get cooldown-blocks pool-data)))
+        (>= (get balance pool-data) (get grant-amount pool-data))))
+      ERR-BENEFICIARY-NOT-ELIGIBLE)
+    ERR-POOL-NOT-FOUND))
+
+(define-read-only (get-pool-count)
+  (ok (var-get pool-counter)))
+
+(define-read-only (get-pools-summary)
+  (ok {
+    total-pools: (var-get pool-counter),
+    active-pools: (get-active-pools-count),
+    total-pool-funds: (get-total-pool-funds)
+  }))
+
+(define-read-only (get-active-pools-count)
+  (let (
+    (pool-count (var-get pool-counter))
+    )
+    (if (> pool-count u0)
+      (fold count-active-pools (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) u0)
+      u0)))
+
+(define-private (count-active-pools (pool-id uint) (acc uint))
+  (let (
+    (pool-data (map-get? RewardPools pool-id))
+    )
+    (if (and (is-some pool-data) (is-eq (get status (unwrap-panic pool-data)) POOL-STATUS-ACTIVE))
+      (+ acc u1)
+      acc)))
+
+(define-read-only (get-total-pool-funds)
+  (let (
+    (pool-count (var-get pool-counter))
+    )
+    (if (> pool-count u0)
+      (fold sum-pool-balances (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) u0)
+      u0)))
+
+(define-private (sum-pool-balances (pool-id uint) (acc uint))
+  (let (
+    (pool-data (map-get? RewardPools pool-id))
+    )
+    (if (is-some pool-data)
+      (+ acc (get balance (unwrap-panic pool-data)))
+      acc)))
+
+
+
+
+
